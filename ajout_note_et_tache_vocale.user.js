@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Modulr - Assistant Vocal Ajout de Notes et Taches
-// @version      9.8.4
+// @version      9.8.5
 // @description  Lu'itilisateur peut ajouter des note et taches modulr en dictant oralement 
 // @match        https://courtage.modulr.fr/*
 // @grant        GM_xmlhttpRequest
@@ -19,14 +19,22 @@
         'gemini-3.5-flash-lite',
     ];
 
+    // Contact previews and related cards can repeat the primary card's IDs.
+    function ltoaClientCard(doc) {
+        const cards = [...doc.querySelectorAll('.vcard')].filter(n =>
+            !n.closest('#clients_users_and_contacts,#related_clients,.client_association_sub_tab,span.hidden,.icons_cell'));
+        const main = cards.filter(n => n.closest('.entity_info_block_0'));
+        return (main.length ? main : cards).length === 1 ? (main[0] || cards[0]) : null;
+    }
+
     function getClientContext() {
-        const name = document.querySelector('.vcard_name')?.innerText || "";
+        const name = ltoaClientCard(document)?.querySelector('.vcard_name,.vcard_company_name')?.innerText || "";
         return name ? `CLIENT : ${name}` : "";
     }
 
     async function callGemini(text, modelIndex = 0) {
         let apiKey = GM_getValue('gemini_api_key', '');
-        if (!apiKey) return alert("Configurez la clé API (roue crantée).");
+        if (!apiKey) { alert("Configurez la clé Gemini dans les réglages."); return ""; }
 
         const model = GEMINI_MODELS[modelIndex];
         if (!model) throw new Error("Aucun modèle n'a répondu.");
@@ -73,84 +81,159 @@
                     } catch (e) { reject(e); }
                 },
                 onerror: () => reject(new Error("Erreur réseau.")),
-                ontimeout: async () => {
-                   if (modelIndex < GEMINI_MODELS.length - 1) resolve(await callGemini(text, modelIndex + 1));
-                   else reject(new Error("Timeout."));
+                ontimeout: () => {
+                    if (modelIndex < GEMINI_MODELS.length - 1) resolve(callGemini(text, modelIndex + 1));
+                    else reject(new Error("Timeout."));
                 }
             });
         });
     }
 
-    function injectInterface() {
-        const target = document.getElementById('task_note');
-        if (!target || document.getElementById('vocal-wrapper')) return;
+    const controls = new Map();
+    let active = null;
+    const visible = el => el.isConnected && !el.disabled && !el.readOnly &&
+        !el.closest('[hidden],.hidden,[aria-hidden="true"]') &&
+        el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
 
+    function mount(target) {
         const wrapper = document.createElement('div');
-        wrapper.id = 'vocal-wrapper';
-        wrapper.style = "background:#f4f7f9; border:1px solid #ced4da; padding:10px; margin-bottom:10px; border-radius:6px; display:flex; flex-direction:column; gap:8px;";
-
-        wrapper.innerHTML = `
-            <div style="display:flex; gap:10px; align-items:center;">
-                <button type="button" id="v-start" style="background:#28a745; color:white; border:none; padding:8px 15px; border-radius:4px; cursor:pointer; font-weight:bold;">🎤 Dictée</button>
-                <button type="button" id="v-stop" style="display:none; background:#dc3545; color:white; border:none; padding:8px 15px; border-radius:4px; cursor:pointer; font-weight:bold;">🛑 Stop</button>
-                <button type="button" id="v-clean" style="background:#007bff; color:white; border:none; padding:8px 15px; border-radius:4px; cursor:pointer; font-weight:bold;">✨ Reformuler</button>
-                <button type="button" id="v-settings" style="background:#6c757d; color:white; border:none; padding:8px; border-radius:4px; cursor:pointer;">⚙️</button>
-            </div>
-            <div id="v-preview" style="font-size:11px; color:#666; font-style:italic;">Prêt pour la saisie...</div>
-        `;
-
-        target.parentNode.insertBefore(wrapper, target);
-        const recognition = new (window.SpeechRecognition || window.webkitSpeechRecognition)();
-        recognition.lang = 'fr-FR';
-        recognition.continuous = true;
-        recognition.interimResults = true;
-
-        wrapper.querySelector('#v-settings').onclick = () => {
-            let k = prompt("Clé API Gemini :", GM_getValue('gemini_api_key', ''));
-            if (k) GM_setValue('gemini_api_key', k.trim());
+        wrapper.className = 'ltoa-voice';
+        wrapper.dataset.field = target.id;
+        wrapper.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px;max-width:100%;font-family:inherit';
+        const control = (label,icon) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'ui_button';
+            const glyph = document.createElement('span');
+            glyph.className = 'fa fa-'+icon;
+            glyph.setAttribute('aria-hidden','true');
+            b.append(glyph,label);
+            wrapper.append(b);
+            return b;
         };
-
-        wrapper.querySelector('#v-start').onclick = () => { recognition.start(); toggleUI(true); };
-        wrapper.querySelector('#v-stop').onclick = () => { recognition.stop(); toggleUI(false); };
-
-        wrapper.querySelector('#v-clean').onclick = async () => {
-            const btn = wrapper.querySelector('#v-clean');
-            const preview = document.getElementById('v-preview');
-            if (!target.value) return;
-
-            btn.disabled = true;
-            btn.innerText = "⏳ Reformulation...";
-            preview.innerText = "Traitement intelligent en cours...";
-
+        const start = control('Dictée','microphone');
+        const stop = control('Arrêter','stop');
+        const clean = control('Reformuler','wand-magic-sparkles');
+        const settings = control('','gear');
+        settings.title = 'Configurer la clé Gemini';
+        settings.setAttribute('aria-label',settings.title);
+        const info = document.createElement('span');
+        info.setAttribute('role','status');
+        info.style.cssText='font-size:12px;overflow-wrap:anywhere;color:var(--mdr-color-text-muted,#56616e);flex:1 1 100px';
+        wrapper.append(info);
+        target.before(wrapper);
+        const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+        let version = 0, speech = null, pending = false;
+        function state() {
+            start.style.display = speech ? 'none' : '';
+            stop.style.display = speech ? '' : 'none';
+            clean.disabled = !!speech || pending;
+            start.disabled = !Speech || pending;
+        }
+        state();
+        if (!Speech) start.title = 'Dictée indisponible sur ce navigateur';
+        function cancel() {
+            version++;
+            const old = speech;
+            speech = null;
+            pending = false;
+            if (active === cancel) active = null;
+            if (old) { try { old.abort(); } catch {} }
+            info.textContent = '';
+            state();
+        }
+        const write = value => {
+            target.value = value;
+            target.dispatchEvent(new Event('input',{bubbles:true}));
+        };
+        settings.onclick = () => {
+            const k = prompt("Clé API Gemini", GM_getValue('gemini_api_key', ''));
+            if (k?.trim()) GM_setValue('gemini_api_key',k.trim());
+        };
+        start.onclick = () => {
+            if (!Speech || !visible(target) || speech || pending) return;
+            active?.();
+            active = cancel;
+            const token = ++version;
             try {
-                const result = await callGemini(target.value);
-                target.value = result;
-                preview.innerText = "✅ Note mise à jour.";
-            } catch (e) {
-                preview.innerText = "❌ Erreur : " + e.message;
+                const session = speech = new Speech();
+                session.lang = 'fr-FR';
+                session.continuous = session.interimResults = true;
+                session.onresult = e => {
+                    if (token !== version || session !== speech || !visible(target)) return;
+                    let interim = '';
+                    for (let i=e.resultIndex;i<e.results.length;i++) {
+                        const text = e.results[i][0].transcript.trim();
+                        if (text && e.results[i].isFinal) write(target.value+(target.value?' ':'')+text);
+                        else interim += text;
+                    }
+                    info.textContent = interim || 'Écoute en cours';
+                };
+                session.onend = () => { if (session === speech) cancel(); };
+                session.onerror = () => {
+                    if (session !== speech) return;
+                    cancel();
+                    info.textContent='Dictée interrompue. Vérifiez le microphone.';
+                };
+                session.start();
+                state();
+                info.textContent = 'Écoute en cours';
+            } catch {
+                cancel();
+                info.textContent='Microphone indisponible';
+            }
+        };
+        stop.onclick = () => { try { speech?.stop(); } catch { cancel(); } };
+        clean.onclick = async () => {
+            const before = target.value;
+            if (!visible(target) || !before.trim() || pending || speech) return;
+            active?.();
+            active = cancel;
+            const token = ++version;
+            pending = true;
+            state();
+            info.textContent = 'Reformulation en cours…';
+            try {
+                const result = await callGemini(before);
+                if (token !== version || !visible(target)) return;
+                if (target.value !== before || !result?.trim()) {
+                    info.textContent = 'Texte initial conservé';
+                    return;
+                }
+                write(result);
+                info.textContent = 'Texte reformulé';
+            } catch {
+                if (token === version) info.textContent='Échec de la reformulation. Texte conservé.';
             } finally {
-                btn.disabled = false;
-                btn.innerText = "✨ Reformuler";
+                if (token === version) {
+                    pending = false;
+                    active = null;
+                    state();
+                }
             }
         };
-
-        recognition.onresult = (e) => {
-            let res = '';
-            for (let i = e.resultIndex; i < e.results.length; ++i) {
-                if (e.results[i].isFinal) target.value += (target.value ? " " : "") + e.results[i][0].transcript;
-                else res += e.results[i][0].transcript;
+        controls.set(target,{wrapper,cancel});
+    }
+    function sync() {
+        for (const [target,{wrapper,cancel}] of controls) {
+            if (!target.isConnected || !wrapper.isConnected || target.parentElement !== wrapper.parentElement || !visible(target)) {
+                cancel();
+                wrapper.remove();
+                controls.delete(target);
             }
-            document.getElementById('v-preview').innerText = "Dictée : " + res;
-        };
+        }
+        for (const target of document.querySelectorAll('textarea#note_description[name="task[notes]"],textarea#task_note')) {
+            if (visible(target) && !controls.has(target)) mount(target);
+        }
     }
-
-    function toggleUI(on) {
-        document.getElementById('v-start').style.display = on ? 'none' : 'inline-block';
-        document.getElementById('v-stop').style.display = on ? 'inline-block' : 'none';
-        if(on) document.getElementById('v-preview').innerText = "🔴 Écoute active...";
+    let timer;
+    function request() {
+        clearTimeout(timer);
+        timer = setTimeout(sync,40);
     }
-
-    const observer = new MutationObserver(() => injectInterface());
-    observer.observe(document.body, { childList: true, subtree: true });
-
+    document.addEventListener('change',e=>{
+        if (e.target?.id?.startsWith('choice_task_mode_')) { active?.(); request(); }
+    },true);
+    new MutationObserver(request).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','aria-hidden','disabled','readonly']});
+    sync();
 })();
